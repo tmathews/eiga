@@ -158,6 +158,9 @@ pub fn open(path: &Path) -> Result<(Info, Box<dyn Media>), String> {
         sound_codec: sound.as_ref().map(|_| "vorbis".into()),
         decoder: "rust",
         subtitles: Vec::new(),
+        // The file's first Vorbis track is the one this reader plays.
+        sound_tracks: sound.iter().map(|_| "Vorbis".into()).collect(),
+        sound_track: sound.as_ref().map(|_| 0),
     };
 
     let reader = Reader {
@@ -251,14 +254,7 @@ impl Reader {
                 if !wanted {
                     return;
                 }
-                let mut rgba = Vec::new();
-                picture.to_rgba(&mut rgba);
-                ready.push_back(Frame {
-                    time,
-                    width: picture.width as u32,
-                    height: picture.height as u32,
-                    rgba,
-                });
+                ready.push_back(picture.to_frame(time));
             })?;
             return Ok(None);
         }

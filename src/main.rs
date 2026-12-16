@@ -16,7 +16,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use stage::input::{InputMap, Key};
-use stage::{Clock, Config, Draw, Engine, Filter, Fit, Sprite, Stage, Vfs, Window};
+use stage::{
+    Clock, Config, Draw, Engine, Filter, Fit, Material, Shade, Sprite, Stage, Vfs, Window,
+};
 
 use decode::Decoder;
 use player::Video;
@@ -32,6 +34,9 @@ enum Action {
     Louder,
     Quieter,
     Subtitles,
+    Sound,
+    Loop,
+    CloseAtEnd,
 }
 
 /// Seconds a press of Left or Right moves.
@@ -46,7 +51,10 @@ fn bindings(map: &mut InputMap<Action>) {
         .bind_key(Action::Mute, Key::M)
         .bind_key(Action::Louder, Key::Up)
         .bind_key(Action::Quieter, Key::Down)
-        .bind_key(Action::Subtitles, Key::C);
+        .bind_key(Action::Subtitles, Key::C)
+        .bind_key(Action::Sound, Key::A)
+        .bind_key(Action::Loop, Key::L)
+        .bind_key(Action::CloseAtEnd, Key::E);
 }
 
 const CONFIG: Config<Action> = Config {
@@ -71,18 +79,83 @@ const USAGE: &str = "usage: eiga [flags] FILE
 
   --decoder rust|ffmpeg   Which reader opens the file. FFmpeg plays nearly
                           anything; the player's own reads VP8 or VP9 with
-                          Vorbis. FFmpeg by default, when it is built in.";
+                          Vorbis. FFmpeg by default, when it is built in.
+  --hwdec auto|none|LIST  Which GPU decoders FFmpeg tries, in order: auto
+                          is vulkan,vaapi,cuda. Video a GPU can't decode
+                          decodes on the CPU.
+  --loop                  Start again at the end.
+  --stay                  Stay open at the end rather than closing.";
 
-/// Draw the picture as large as fits the window, centred.
-fn draw(engine: &mut impl Engine<Action>, video: &Video) {
-    let (Some(image), Some([x, y, w, _])) = (video.image(), ui::video_rect(engine, video)) else {
+/// GPU decoders FFmpeg tries unless told otherwise, best first.
+const HARDWARE: &[&str] = &["vulkan", "vaapi", "cuda"];
+
+/// The shader that turns a picture's planes into colour, built in so it
+/// can't go missing.
+const YUV_SHADER: &[u8] = include_bytes!("../shaders/yuv.frag.spv");
+
+/// What the command line asked for.
+struct Args {
+    path: String,
+    decoder: Decoder,
+    hardware: Vec<String>,
+    looping: bool,
+    stay: bool,
+}
+
+fn parse(rest: &[String]) -> Option<Args> {
+    let mut args = Args {
+        path: String::new(),
+        decoder: Decoder::Auto,
+        hardware: HARDWARE.iter().map(|s| s.to_string()).collect(),
+        looping: false,
+        stay: false,
+    };
+    let mut path = None;
+    let mut it = rest.iter().flat_map(|a| match a.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => vec![flag.to_string(), value.to_string()],
+        _ => vec![a.clone()],
+    });
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--decoder" => {
+                args.decoder = match it.next()?.as_str() {
+                    "rust" => Decoder::Rust,
+                    "ffmpeg" => Decoder::Ffmpeg,
+                    _ => return None,
+                }
+            }
+            "--hwdec" => {
+                args.hardware = match it.next()?.as_str() {
+                    "auto" => args.hardware,
+                    "none" => Vec::new(),
+                    list => list.split(',').map(str::to_string).collect(),
+                }
+            }
+            "--loop" => args.looping = true,
+            "--stay" => args.stay = true,
+            flag if flag.starts_with("--") => return None,
+            _ if path.is_some() => return None,
+            _ => path = Some(arg),
+        }
+    }
+    args.path = path?;
+    Some(args)
+}
+
+/// Draw the picture as large as fits the window, centred, its planes
+/// turned into colour by the YUV material.
+fn draw(engine: &mut impl Engine<Action>, video: &Video, material: Material) {
+    let (Some((luma, chroma, params)), Some([x, y, w, h])) =
+        (video.picture(), ui::video_rect(engine, video))
+    else {
         return;
     };
-    let Some((iw, ih)) = engine.image_size(image) else {
+    let Some((iw, ih)) = engine.image_size(luma) else {
         return;
     };
-    let mut sprite = Sprite::new(image, [0.0, 0.0, iw as f32, ih as f32], x, y);
-    sprite.scale = [w / iw as f32; 2];
+    let mut sprite = Sprite::new(luma, [0.0, 0.0, iw as f32, ih as f32], x, y);
+    sprite.scale = [w / iw as f32, h / ih as f32];
+    sprite.shade = Some(Shade::new(material, params).with_texture(chroma));
     engine.draw(Draw::Sprite(sprite));
 }
 
@@ -95,16 +168,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (path, decoder) = match opts.rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [path] => (path, Decoder::Auto),
-        ["--decoder", "rust", path] | ["--decoder=rust", path] => (path, Decoder::Rust),
-        ["--decoder", "ffmpeg", path] | ["--decoder=ffmpeg", path] => (path, Decoder::Ffmpeg),
-        _ => {
-            eprintln!("{USAGE}\n\n{}", stage::args::USAGE);
-            return ExitCode::from(2);
-        }
+    let Some(args) = parse(&opts.rest) else {
+        eprintln!("{USAGE}\n\n{}", stage::args::USAGE);
+        return ExitCode::from(2);
     };
-    let mut video = match Video::open(Path::new(path), decoder) {
+    let path = args.path.as_str();
+    let hardware: Vec<&str> = args.hardware.iter().map(String::as_str).collect();
+    let mut video = match Video::open(Path::new(path), args.decoder, &hardware) {
         Ok(video) => video,
         Err(e) => {
             eprintln!("{e}");
@@ -126,7 +196,13 @@ fn main() -> ExitCode {
         },
         info.decoder,
     );
-    let mut stage = Stage::new(&CONFIG, Vfs::new(), !opts.mute);
+    video.looping = args.looping;
+    let mut vfs = Vfs::new();
+    if let Err(e) = vfs.mount_files(&[("shaders/yuv.frag.spv", YUV_SHADER)]) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let mut stage = Stage::new(&CONFIG, vfs, !opts.mute);
     let mut window = match Window::with_options(&CONFIG, &stage, &opts) {
         Ok(window) => window,
         Err(e) => {
@@ -134,13 +210,30 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let material = match stage.material("shaders/yuv.frag.spv") {
+        Ok(material) => material,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut ui = ui::Ui::new(&mut stage);
+    ui.close_at_end = !args.stay;
     let mut clock = Clock::new();
     while window.poll(&mut stage) {
         let dt = clock.dt();
         if stage.pressed(Action::Pause) {
-            video.set_paused(!video.paused());
+            video.toggle_play(&mut stage);
             ui.wake();
+        }
+        if stage.pressed(Action::Sound) {
+            ui.next_sound_track(&mut stage, &mut video);
+        }
+        if stage.pressed(Action::Loop) {
+            ui.toggle_loop(&mut video);
+        }
+        if stage.pressed(Action::CloseAtEnd) {
+            ui.toggle_close_at_end();
         }
         if stage.pressed(Action::Mute) {
             ui.toggle_mute(&mut stage, &mut video);
@@ -170,12 +263,13 @@ fn main() -> ExitCode {
         }
         ui.update(&mut stage, &mut video, dt);
         video.update(&mut stage);
-        if video.ended() || video.error().is_some() {
+        let finished = video.ended() && !video.looping && ui.close_at_end;
+        if finished || video.error().is_some() {
             stage.quit();
         }
         stage.end_tick();
         stage.clear_draws();
-        draw(&mut stage, &video);
+        draw(&mut stage, &video, material);
         ui.draw(&mut stage, &video);
         if let Err(e) = window.present(&stage) {
             eprintln!("{e}");

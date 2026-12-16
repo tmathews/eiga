@@ -12,13 +12,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use stage::{
-    Alpha, Bitmap, Bus, Engine, Filter, GameClock, Image, ImageOptions, SoundHandle, SoundWriter,
+    Alpha, Bitmap, Bus, Engine, Filter, GameClock, Image, ImageOptions, PlaneFormat, SoundHandle,
+    SoundWriter,
 };
 
-use crate::decode::{self, Chunk, Cue, CueBody, Decoder, Frame, Info, Item, Source};
+use crate::decode::{self, Chunk, Cue, CueBody, Decoder, Frame, Info, Item, Seek, Source};
+use crate::picture::Samples;
 
 /// Seconds of sound kept written ahead: enough to ride out a hitch.
 const SOUND_AHEAD: f64 = 0.15;
+
+/// The most silence put before sound that starts late: past this, the
+/// sound is taken to start where it says.
+const MAX_LEAD: f64 = 10.0;
 
 /// Pictures kept ready: enough to ride out a slow one.
 const FRAMES_AHEAD: usize = 4;
@@ -33,7 +39,10 @@ pub struct Video {
     seek: u64,
     /// The decoder has handed over the rest of the file.
     drained: bool,
-    image: Option<Image>,
+    /// The picture's brightness and colour planes, and the shader's
+    /// parameters for them.
+    planes: Option<(Image, Image)>,
+    params: [f32; 20],
     /// Nothing has shown since opening or seeking: the first picture to
     /// come shows at once, so there is something to see while sound starts.
     fresh: bool,
@@ -57,6 +66,12 @@ pub struct Video {
     volume: f32,
     /// The subtitle track showing, counted as in the file's info.
     subtitles: Option<usize>,
+    /// The sound track playing, and one asked for that the decoder has
+    /// yet to be told of.
+    sound_track: Option<usize>,
+    new_sound_track: bool,
+    /// Start again from the beginning at the end.
+    pub looping: bool,
     /// Cues not yet over, in the order they start.
     cues: VecDeque<Cue>,
     /// The image a picture subtitle draws from, and the start of the cue
@@ -68,15 +83,19 @@ pub struct Video {
 
 impl Video {
     /// Open the file at `path` and start decoding it in the background.
-    pub fn open(path: &Path, decoder: Decoder) -> Result<Video, String> {
-        let source = decode::open(path, decoder)?;
+    pub fn open(path: &Path, decoder: Decoder, hardware: &[&str]) -> Result<Video, String> {
+        let source = decode::open(path, decoder, hardware)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Video {
-            sound_over: source.info.sound.is_none(),
+            sound_over: source.info.sound_track.is_none(),
+            sound_track: source.info.sound_track,
+            new_sound_track: false,
+            looping: false,
             source,
             seek: 0,
             drained: false,
-            image: None,
+            planes: None,
+            params: [0.0; 20],
             fresh: true,
             name: format!("video:{id}"),
             frames: VecDeque::new(),
@@ -100,9 +119,12 @@ impl Video {
         &self.source.info
     }
 
-    /// The picture to draw, once the first has decoded.
-    pub fn image(&self) -> Option<Image> {
-        self.image
+    /// The picture to draw, once the first has decoded: its brightness and
+    /// colour planes, and the parameters `yuv.frag` takes to turn them
+    /// into colour.
+    pub fn picture(&self) -> Option<(Image, Image, &[f32; 20])> {
+        let (luma, chroma) = self.planes?;
+        Some((luma, chroma, &self.params))
     }
 
     /// Seconds into the file.
@@ -112,6 +134,16 @@ impl Video {
 
     pub fn paused(&self) -> bool {
         self.paused
+    }
+
+    /// Pause or carry on, and from the end start again.
+    pub fn toggle_play<A>(&mut self, engine: &mut impl Engine<A>) {
+        if self.ended() {
+            self.seek(engine, 0.0);
+            self.set_paused(false);
+        } else {
+            self.set_paused(!self.paused);
+        }
     }
 
     /// Hold the picture and the sound where they are, or carry on.
@@ -133,7 +165,12 @@ impl Video {
     pub fn seek<A>(&mut self, engine: &mut impl Engine<A>, time: f64) {
         let end = self.source.info.duration.unwrap_or(f64::MAX);
         let time = time.clamp(0.0, end);
-        self.seek = self.source.seek(time, self.subtitles);
+        self.seek = self.source.seek(Seek {
+            time,
+            subtitles: self.subtitles,
+            sound: self.sound_track.filter(|_| self.new_sound_track),
+        });
+        self.new_sound_track = false;
         self.drained = false;
         self.cues.clear();
         self.frames.clear();
@@ -145,7 +182,7 @@ impl Video {
             engine.stop(handle, 0.0);
         }
         self.sound_start = None;
-        self.sound_over = self.source.info.sound.is_none();
+        self.sound_over = self.sound_track.is_none();
         self.free = None;
         self.fresh = true;
         self.time = time;
@@ -173,6 +210,21 @@ impl Video {
     pub fn set_subtitles<A>(&mut self, engine: &mut impl Engine<A>, track: Option<usize>) {
         if track != self.subtitles {
             self.subtitles = track;
+            self.seek(engine, self.time);
+        }
+    }
+
+    /// The sound track playing.
+    pub fn sound_track(&self) -> Option<usize> {
+        self.sound_track
+    }
+
+    /// Play another sound track, counted as in the file's info. The file
+    /// is read again from here.
+    pub fn set_sound_track<A>(&mut self, engine: &mut impl Engine<A>, track: usize) {
+        if Some(track) != self.sound_track && track < self.source.info.sound_tracks.len() {
+            self.sound_track = Some(track);
+            self.new_sound_track = true;
             self.seek(engine, self.time);
         }
     }
@@ -269,9 +321,14 @@ impl Video {
     /// Call once a frame: feeds the sound, and shows the picture that is
     /// due.
     pub fn update<A>(&mut self, engine: &mut impl Engine<A>) {
+        if self.looping && self.ended() {
+            self.seek(engine, 0.0);
+        }
         self.feed_sound(engine);
-        if !self.paused {
-            self.time = self.now();
+        // Held at the end, for a player that stays open there.
+        if !self.paused && !self.ended() {
+            let end = self.source.info.duration.unwrap_or(f64::MAX);
+            self.time = self.now().min(end);
         }
         self.fill();
         let mut due = None;
@@ -343,23 +400,36 @@ impl Video {
             // time asked for.
             self.free = Some((frame.time.max(self.time), self.clock()));
         }
-        let bitmap = match Bitmap::rgba(frame.width, frame.height, frame.rgba, Alpha::Premultiplied)
-        {
-            Ok(bitmap) => bitmap,
+        self.params = frame.params();
+        let deep = frame.samples != Samples::Eight;
+        let (one, two) = match deep {
+            true => (PlaneFormat::R16, PlaneFormat::Rg16),
+            false => (PlaneFormat::R8, PlaneFormat::Rg8),
+        };
+        let planes = Bitmap::plane(frame.width, frame.height, one, frame.luma).and_then(|luma| {
+            let chroma = Bitmap::plane(frame.chroma_width, frame.chroma_height, two, frame.chroma)?;
+            Ok((luma, chroma))
+        });
+        let (luma, chroma) = match planes {
+            Ok(planes) => planes,
             Err(e) => {
                 self.error = Some(e);
                 return;
             }
         };
-        match self.image {
-            Some(image) => engine.replace_image(image, bitmap),
+        match self.planes {
+            Some((a, b)) => {
+                engine.replace_image(a, luma);
+                engine.replace_image(b, chroma);
+            }
             None => {
                 let opts = ImageOptions {
-                    alpha: Alpha::Premultiplied,
                     filter: Some(Filter::Linear),
                     ..Default::default()
                 };
-                self.image = Some(engine.insert_image(&self.name, bitmap, opts));
+                let a = engine.insert_image(&format!("{}:luma", self.name), luma, opts);
+                let b = engine.insert_image(&format!("{}:chroma", self.name), chroma, opts);
+                self.planes = Some((a, b));
             }
         }
     }
@@ -396,6 +466,18 @@ impl Video {
                 }
                 continue;
             };
+            // Sound that starts after the picture, as some files' does, is
+            // led by silence: the stream is the clock, and the pictures
+            // before the sound would otherwise be passed over.
+            let gap = chunk.time - self.time;
+            if self.sound_start.is_none() && self.written == 0 && gap > 0.01 && gap < MAX_LEAD {
+                let frames = (gap * f64::from(rate)).round() as usize;
+                self.chunks.push_front(Chunk {
+                    time: self.time,
+                    samples: vec![0.0; frames * 2],
+                });
+                continue;
+            }
             let within = (self.written / 2) as f64 / f64::from(rate);
             self.sound_start.get_or_insert(chunk.time + within);
             let want = (short * f64::from(rate)).ceil() as usize * 2;
@@ -444,7 +526,8 @@ impl Video {
         if let Some((handle, _)) = &self.stream {
             engine.stop(*handle, 0.05);
         }
-        for image in self.image.into_iter().chain(self.cue_image.map(|c| c.0)) {
+        let planes = self.planes.into_iter().flat_map(|(a, b)| [a, b]);
+        for image in planes.chain(self.cue_image.map(|c| c.0)) {
             engine.free_image(image);
         }
     }

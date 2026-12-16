@@ -6,7 +6,11 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 #include <limits.h>
@@ -15,16 +19,26 @@
 #include <string.h>
 
 typedef struct {
-    int width, height;
+    int width, height; // the picture's size as shown, with square pixels
     double duration;   // seconds; 0 when the file doesn't say
-    int sound_rate;    // 0 without sound
+    int sound_rate;    // every sound track comes out at this rate; 0 without sound
     char video[32];    // codec names, for the log
     char sound[32];
 } EigaInfo;
 
+// What a picture's values mean, as the file says.
+enum { EIGA_MATRIX_UNKNOWN, EIGA_MATRIX_601, EIGA_MATRIX_709, EIGA_MATRIX_2020 };
+enum { EIGA_TRANSFER_STANDARD, EIGA_TRANSFER_PQ, EIGA_TRANSFER_HLG };
+
 typedef struct {
     double time;       // seconds from the start of the file
-    int width, height; // a picture's size as shown
+    // A picture: its planes' sizes in samples, bytes a sample (1, or 2 with
+    // the value in the top bits unless `low`), and its colours. Fetched with
+    // eiga_picture.
+    int width, height, chroma_w, chroma_h, bytes, low;
+    int matrix, full_range, transfer, wide, depth;
+    double peak;       // nits; 0 when the file doesn't say
+    int hardware;      // decoded by the GPU
     const float *samples; // stereo, interleaved; valid until the next call
     int frames;
     // A subtitle: shown from `time` to `end`, or until the next when `end`
@@ -45,6 +59,16 @@ typedef struct Eiga {
     int vstream, astream, sstream;
     int subtitles[EIGA_MAX_SUBTITLES]; // the file's subtitle streams
     int subtitle_count;
+    int sounds[EIGA_MAX_SUBTITLES];    // its sound streams
+    int sound_count, sound_default;
+    int rate;          // the rate every sound track is brought to
+    AVBufferRef *hw;   // the GPU decoding device, when there is one
+    enum AVPixelFormat hw_format;
+    AVFrame *hwframe;  // a GPU picture brought into memory
+    AVFrame *picture;  // the picture eiga_next returned: vframe or hwframe
+    enum AVPixelFormat out_format;
+    int layout;        // how the picture's planes are laid out: EIGA_PLANAR...
+    double peak;       // the brightest the file says it gets, in nits
     char *text;        // the last subtitle's text or picture
     uint8_t *rgba;
     AVPacket *pkt;
@@ -63,6 +87,9 @@ typedef struct Eiga {
     char err[256];
 } Eiga;
 
+int eiga_sound_select(Eiga *eiga, int n);
+static int describe_picture(Eiga *eiga, EigaItem *item);
+
 static int fail(Eiga *eiga, const char *what, int code) {
     char why[128];
     av_strerror(code, why, sizeof why);
@@ -72,7 +99,43 @@ static int fail(Eiga *eiga, const char *what, int code) {
 
 const char *eiga_error(Eiga *eiga) { return eiga->err; }
 
-static int open_decoder(Eiga *eiga, int stream, AVCodecContext **out) {
+// Offered the formats a picture can be decoded to: the GPU's when it can
+// take this stream, and otherwise the first the CPU decodes to.
+static enum AVPixelFormat pick_format(AVCodecContext *dec, const enum AVPixelFormat *formats) {
+    Eiga *eiga = dec->opaque;
+    for (const enum AVPixelFormat *f = formats; *f != AV_PIX_FMT_NONE; f++)
+        if (*f == eiga->hw_format)
+            return *f;
+    for (const enum AVPixelFormat *f = formats; *f != AV_PIX_FMT_NONE; f++)
+        if (!(av_pix_fmt_desc_get(*f)->flags & AV_PIX_FMT_FLAG_HWACCEL))
+            return *f;
+    return AV_PIX_FMT_NONE;
+}
+
+// Open the first GPU decoding device in `kinds`, a comma-separated list of
+// FFmpeg's names for them, that decodes this codec.
+static void open_hardware(Eiga *eiga, const AVCodec *codec, const char *kinds) {
+    char list[128];
+    snprintf(list, sizeof list, "%s", kinds ? kinds : "");
+    for (char *save, *kind = strtok_r(list, ",", &save); kind; kind = strtok_r(NULL, ",", &save)) {
+        enum AVHWDeviceType type = av_hwdevice_find_type_by_name(kind);
+        if (type == AV_HWDEVICE_TYPE_NONE)
+            continue;
+        for (int i = 0;; i++) {
+            const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
+            if (!config)
+                break;
+            if (config->device_type != type || !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+                continue;
+            if (av_hwdevice_ctx_create(&eiga->hw, type, NULL, NULL, 0) < 0)
+                break;
+            eiga->hw_format = config->pix_fmt;
+            return;
+        }
+    }
+}
+
+static int open_decoder(Eiga *eiga, int stream, AVCodecContext **out, const char *hardware) {
     AVStream *st = eiga->fmt->streams[stream];
     const AVCodec *codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!codec)
@@ -84,6 +147,14 @@ static int open_decoder(Eiga *eiga, int stream, AVCodecContext **out) {
     if (r >= 0) {
         dec->pkt_timebase = st->time_base;
         dec->thread_count = 0; // as many as the machine has
+        if (hardware) {
+            open_hardware(eiga, codec, hardware);
+            if (eiga->hw) {
+                dec->hw_device_ctx = av_buffer_ref(eiga->hw);
+                dec->opaque = eiga;
+                dec->get_format = pick_format;
+            }
+        }
         r = avcodec_open2(dec, codec, NULL);
     }
     if (r < 0) {
@@ -107,6 +178,8 @@ void eiga_close(Eiga *eiga) {
     av_frame_free(&eiga->vframe);
     av_frame_free(&eiga->aframe);
     av_frame_free(&eiga->out);
+    av_frame_free(&eiga->hwframe);
+    av_buffer_unref(&eiga->hw);
     sws_free_context(&eiga->sws);
     swr_free(&eiga->swr);
     av_channel_layout_uninit(&eiga->swr_layout);
@@ -124,12 +197,27 @@ static void shown_size(Eiga *eiga, const AVFrame *frame, int *w, int *h) {
 }
 
 // Open `path`. On failure returns NULL with the reason in `err`.
-Eiga *eiga_open(const char *path, EigaInfo *info, char *err, int err_len) {
+// The brightest a stream says it gets, in nits, from its light level or
+// else from the screen it was mastered on; 0 when it doesn't say.
+static double side_peak(const AVPacketSideData *data, int count) {
+    const AVPacketSideData *light = av_packet_side_data_get(data, count, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    if (light && ((AVContentLightMetadata *)light->data)->MaxCLL)
+        return ((AVContentLightMetadata *)light->data)->MaxCLL;
+    const AVPacketSideData *mastering = av_packet_side_data_get(data, count, AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    if (mastering && ((AVMasteringDisplayMetadata *)mastering->data)->has_luminance)
+        return av_q2d(((AVMasteringDisplayMetadata *)mastering->data)->max_luminance);
+    return 0;
+}
+
+// Open `path`, decoding video on the first of the GPU devices in `hardware`
+// that can (NULL for none). On failure returns NULL with the reason in `err`.
+Eiga *eiga_open(const char *path, const char *hardware, EigaInfo *info, char *err, int err_len) {
     Eiga *eiga = av_mallocz(sizeof *eiga);
     if (!eiga)
         return NULL;
     av_log_set_level(AV_LOG_ERROR);
     eiga->vstream = eiga->astream = eiga->sstream = -1;
+    eiga->hw_format = AV_PIX_FMT_NONE;
     const char *step = "opening";
     int r = avformat_open_input(&eiga->fmt, path, NULL, NULL);
     if (r >= 0) {
@@ -142,7 +230,7 @@ Eiga *eiga_open(const char *path, EigaInfo *info, char *err, int err_len) {
     }
     if (r >= 0) {
         step = "opening its video decoder";
-        r = open_decoder(eiga, eiga->vstream, &eiga->vdec);
+        r = open_decoder(eiga, eiga->vstream, &eiga->vdec, hardware);
     }
     if (r < 0) {
         fail(eiga, step, r);
@@ -151,26 +239,44 @@ Eiga *eiga_open(const char *path, EigaInfo *info, char *err, int err_len) {
         return NULL;
     }
     // Sound that can't be decoded is left out: the picture still plays.
-    eiga->astream = av_find_best_stream(eiga->fmt, AVMEDIA_TYPE_AUDIO, -1, eiga->vstream, NULL, 0);
-    if (eiga->astream >= 0 && open_decoder(eiga, eiga->astream, &eiga->adec) < 0)
-        eiga->astream = -1;
+    int best = av_find_best_stream(eiga->fmt, AVMEDIA_TYPE_AUDIO, -1, eiga->vstream, NULL, 0);
+    eiga->sound_default = -1;
     for (unsigned i = 0; i < eiga->fmt->nb_streams; i++) {
         AVStream *st = eiga->fmt->streams[i];
-        if ((int)i != eiga->vstream && (int)i != eiga->astream)
+        if ((int)i != eiga->vstream)
             st->discard = AVDISCARD_ALL;
-        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && eiga->subtitle_count < EIGA_MAX_SUBTITLES &&
-            avcodec_find_decoder(st->codecpar->codec_id))
+        if (!avcodec_find_decoder(st->codecpar->codec_id))
+            continue;
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && eiga->subtitle_count < EIGA_MAX_SUBTITLES)
             eiga->subtitles[eiga->subtitle_count++] = i;
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && eiga->sound_count < EIGA_MAX_SUBTITLES) {
+            if ((int)i == best || (best < 0 && eiga->sound_default < 0))
+                eiga->sound_default = eiga->sound_count;
+            eiga->sounds[eiga->sound_count++] = i;
+        }
     }
+    // Every track is brought to the first's rate, so the stream it plays
+    // into need not change with the track.
+    while (eiga->sound_default >= 0) {
+        if (eiga_sound_select(eiga, eiga->sound_default) == 0) {
+            eiga->rate = eiga->adec->sample_rate;
+            break;
+        }
+        // That one won't open: try the next, and give up after the last.
+        eiga->sound_default = eiga->sound_default + 1 < eiga->sound_count ? eiga->sound_default + 1 : -1;
+    }
+    AVStream *vst = eiga->fmt->streams[eiga->vstream];
+    eiga->peak = side_peak(vst->codecpar->coded_side_data, vst->codecpar->nb_coded_side_data);
 
     eiga->pkt = av_packet_alloc();
     eiga->vframe = av_frame_alloc();
     eiga->aframe = av_frame_alloc();
     eiga->out = av_frame_alloc();
+    eiga->hwframe = av_frame_alloc();
     eiga->sws = sws_alloc_context();
     if (eiga->sws) {
         eiga->sws->flags = SWS_BILINEAR;
-        eiga->sws->threads = 0;
+        eiga->sws->threads = 1; // threaded, it leaves rows out of semi-planar output
     }
     if (eiga->fmt->start_time != AV_NOPTS_VALUE)
         eiga->start = eiga->fmt->start_time / (double)AV_TIME_BASE;
@@ -184,17 +290,29 @@ Eiga *eiga_open(const char *path, EigaInfo *info, char *err, int err_len) {
         info->duration = eiga->fmt->duration / (double)AV_TIME_BASE;
     snprintf(info->video, sizeof info->video, "%s", avcodec_get_name(par->codec_id));
     if (eiga->adec) {
-        info->sound_rate = eiga->adec->sample_rate;
+        info->sound_rate = eiga->rate;
         snprintf(info->sound, sizeof info->sound, "%s", avcodec_get_name(eiga->adec->codec_id));
     }
     return eiga;
 }
 
+// The GPU device decoding video, by FFmpeg's name for it, or NULL.
+const char *eiga_hardware(Eiga *eiga) {
+    if (!eiga->hw)
+        return NULL;
+    return av_hwdevice_get_type_name(((AVHWDeviceContext *)eiga->hw->data)->type);
+}
+
+int eiga_sound_count(Eiga *eiga) { return eiga->sound_count; }
+
+// The sound track played unless told otherwise, or -1.
+int eiga_sound_default(Eiga *eiga) { return eiga->sound_default; }
+
 int eiga_subtitle_count(Eiga *eiga) { return eiga->subtitle_count; }
 
-// Describe subtitle track `n` for a menu: its language and title.
-void eiga_subtitle_name(Eiga *eiga, int n, char *name, int len) {
-    AVStream *st = eiga->fmt->streams[eiga->subtitles[n]];
+// Describe a stream for a menu: its language and title, or else its place.
+static void describe(Eiga *eiga, int stream, int n, char *name, int len) {
+    AVStream *st = eiga->fmt->streams[stream];
     const AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", NULL, 0);
     const AVDictionaryEntry *title = av_dict_get(st->metadata, "title", NULL, 0);
     if (lang && title)
@@ -205,6 +323,29 @@ void eiga_subtitle_name(Eiga *eiga, int n, char *name, int len) {
         snprintf(name, len, "Track %d", n + 1);
 }
 
+void eiga_subtitle_name(Eiga *eiga, int n, char *name, int len) { describe(eiga, eiga->subtitles[n], n, name, len); }
+
+void eiga_sound_name(Eiga *eiga, int n, char *name, int len) { describe(eiga, eiga->sounds[n], n, name, len); }
+
+// Decode sound track `n` from here on.
+int eiga_sound_select(Eiga *eiga, int n) {
+    if (n < 0 || n >= eiga->sound_count)
+        return 0;
+    AVCodecContext *dec = NULL;
+    int r = open_decoder(eiga, eiga->sounds[n], &dec, NULL);
+    if (r < 0)
+        return fail(eiga, "sound", r);
+    if (eiga->astream >= 0)
+        eiga->fmt->streams[eiga->astream]->discard = AVDISCARD_ALL;
+    avcodec_free_context(&eiga->adec);
+    swr_free(&eiga->swr);
+    eiga->adec = dec;
+    eiga->astream = eiga->sounds[n];
+    eiga->fmt->streams[eiga->astream]->discard = AVDISCARD_DEFAULT;
+    eiga->adone = 0;
+    return 0;
+}
+
 // Decode subtitle track `n` from here on, or none when `n` is negative.
 int eiga_subtitle_select(Eiga *eiga, int n) {
     if (eiga->sstream >= 0)
@@ -213,7 +354,7 @@ int eiga_subtitle_select(Eiga *eiga, int n) {
     eiga->sstream = -1;
     if (n < 0 || n >= eiga->subtitle_count)
         return 0;
-    int r = open_decoder(eiga, eiga->subtitles[n], &eiga->sdec);
+    int r = open_decoder(eiga, eiga->subtitles[n], &eiga->sdec, NULL);
     if (r < 0)
         return fail(eiga, "subtitles", r);
     eiga->sstream = eiga->subtitles[n];
@@ -232,8 +373,8 @@ static int resample(Eiga *eiga) {
         av_channel_layout_compare(&eiga->swr_layout, &f->ch_layout)) {
         swr_free(&eiga->swr);
         AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-        int r = swr_alloc_set_opts2(&eiga->swr, &stereo, AV_SAMPLE_FMT_FLT, f->sample_rate,
-                                    &f->ch_layout, f->format, f->sample_rate, 0, NULL);
+        int r = swr_alloc_set_opts2(&eiga->swr, &stereo, AV_SAMPLE_FMT_FLT, eiga->rate, &f->ch_layout,
+                                    f->format, f->sample_rate, 0, NULL);
         if (r >= 0)
             r = swr_init(eiga->swr);
         if (r < 0)
@@ -362,8 +503,7 @@ int eiga_next(Eiga *eiga, EigaItem *item) {
                     continue;
                 }
                 item->time = time;
-                shown_size(eiga, f, &item->width, &item->height);
-                return 1;
+                return describe_picture(eiga, item);
             }
             if (r == AVERROR_EOF)
                 eiga->vdone = 1;
@@ -427,34 +567,169 @@ static void keep(void *opaque, uint8_t *data) {
     (void)data;
 }
 
-// Write the picture eiga_next just returned as RGBA into `dst`, which holds
-// `width * height * 4` bytes of the size eiga_next gave. Whatever the file's
-// colours, the result is for a standard screen: wide-range (HDR) pictures
-// are brought into range here.
-int eiga_picture(Eiga *eiga, uint8_t *dst, int width, int height) {
-    AVFrame *src = eiga->vframe, *out = eiga->out;
-    av_frame_unref(out);
-    out->format = AV_PIX_FMT_RGBA;
-    out->width = width;
-    out->height = height;
-    out->color_range = AVCOL_RANGE_JPEG;
-    out->colorspace = AVCOL_SPC_RGB;
-    // A picture that says nothing of its colours passes through as it is.
-    int wide = src->color_trc == AVCOL_TRC_SMPTE2084 || src->color_trc == AVCOL_TRC_ARIB_STD_B67;
-    if (wide || src->color_primaries == AVCOL_PRI_BT2020) {
-        out->color_primaries = AVCOL_PRI_BT709;
-        out->color_trc = AVCOL_TRC_BT709;
-        if (src->color_trc == AVCOL_TRC_UNSPECIFIED)
-            src->color_trc = AVCOL_TRC_BT709;
-    } else {
-        out->color_primaries = src->color_primaries;
-        out->color_trc = src->color_trc;
+// How a picture's planes are taken: Y, U and V in planes of their own are
+// woven; U and V already side by side are copied; anything else goes
+// through swscale.
+enum { EIGA_PLANAR, EIGA_SEMI_PLANAR, EIGA_SWSCALE };
+
+static int layout_of(const AVPixFmtDescriptor *d) {
+    uint64_t odd = AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_RGB |
+                   AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT;
+    if (d->nb_components != 3 || !(d->flags & AV_PIX_FMT_FLAG_PLANAR) || (d->flags & odd))
+        return EIGA_SWSCALE;
+    int bytes = d->comp[0].depth > 8 ? 2 : 1;
+    if (d->comp[0].step != bytes || d->comp[0].plane != 0)
+        return EIGA_SWSCALE;
+    if (d->comp[1].plane == 1 && d->comp[2].plane == 2 && d->comp[0].shift == 0)
+        return EIGA_PLANAR;
+    // U before V, and the value at the top of its sample.
+    if (d->comp[1].plane == 1 && d->comp[2].plane == 1 && d->comp[1].offset < d->comp[2].offset &&
+        d->comp[0].shift + d->comp[0].depth == 8 * bytes)
+        return EIGA_SEMI_PLANAR;
+    return EIGA_SWSCALE;
+}
+
+// The semi-planar format a picture goes to the GPU in: brightness in one
+// plane, the two colours side by side in another, at the colour's own size.
+// Deeper than 8 bits goes in 16 with the value at the top.
+static enum AVPixelFormat gpu_format(const AVPixFmtDescriptor *d) {
+    int deep = d->comp[0].depth > 8;
+    enum AVPixelFormat f;
+    if (d->log2_chroma_w == 0 && d->log2_chroma_h == 0)
+        f = deep ? AV_PIX_FMT_P410 : AV_PIX_FMT_NV24;
+    else if (d->log2_chroma_w == 1 && d->log2_chroma_h == 0)
+        f = deep ? AV_PIX_FMT_P210 : AV_PIX_FMT_NV16;
+    else
+        f = deep ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+    // Whatever swscale can't write goes as 4:2:0.
+    if (!sws_test_format(f, 1))
+        f = deep ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+    return f;
+}
+
+// Fill in the picture just decoded: bring it into memory if the GPU decoded
+// it, and say what its planes will hold. Returns 1, or < 0 on failure.
+static int describe_picture(Eiga *eiga, EigaItem *item) {
+    AVFrame *f = eiga->vframe;
+    item->hardware = f->format == eiga->hw_format;
+    if (item->hardware) {
+        av_frame_unref(eiga->hwframe);
+        int r = av_hwframe_transfer_data(eiga->hwframe, f, 0);
+        if (r >= 0)
+            r = av_frame_copy_props(eiga->hwframe, f);
+        av_frame_unref(f);
+        if (r < 0)
+            return fail(eiga, "bringing a picture from the GPU", r);
+        f = eiga->hwframe;
     }
-    out->buf[0] = av_buffer_create(dst, (size_t)width * height * 4, keep, NULL, 0);
-    if (!out->buf[0])
+    eiga->picture = f;
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+    if (!d)
+        return fail(eiga, "picture", AVERROR(EINVAL));
+    eiga->layout = layout_of(d);
+    eiga->out_format = eiga->layout == EIGA_SWSCALE ? gpu_format(d) : f->format;
+    const AVPixFmtDescriptor *out = av_pix_fmt_desc_get(eiga->out_format);
+    item->width = f->width;
+    item->height = f->height;
+    item->chroma_w = AV_CEIL_RSHIFT(f->width, out->log2_chroma_w);
+    item->chroma_h = AV_CEIL_RSHIFT(f->height, out->log2_chroma_h);
+    item->bytes = out->comp[0].depth > 8 ? 2 : 1;
+    item->depth = out->comp[0].depth;
+    item->low = eiga->layout == EIGA_PLANAR && item->bytes == 2;
+
+    switch (f->colorspace) {
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+        item->matrix = EIGA_MATRIX_601;
+        break;
+    case AVCOL_SPC_BT709:
+        item->matrix = EIGA_MATRIX_709;
+        break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        item->matrix = EIGA_MATRIX_2020;
+        break;
+    default:
+        item->matrix = EIGA_MATRIX_UNKNOWN;
+    }
+    item->full_range = f->color_range == AVCOL_RANGE_JPEG;
+    item->transfer = f->color_trc == AVCOL_TRC_SMPTE2084      ? EIGA_TRANSFER_PQ
+                     : f->color_trc == AVCOL_TRC_ARIB_STD_B67 ? EIGA_TRANSFER_HLG
+                                                              : EIGA_TRANSFER_STANDARD;
+    item->wide = f->color_primaries == AVCOL_PRI_BT2020;
+    // A picture's own light level, when it carries one, holds from there on.
+    const AVFrameSideData *light = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    const AVFrameSideData *mastering = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    if (light && ((AVContentLightMetadata *)light->data)->MaxCLL)
+        eiga->peak = ((AVContentLightMetadata *)light->data)->MaxCLL;
+    else if (mastering && ((AVMasteringDisplayMetadata *)mastering->data)->has_luminance)
+        eiga->peak = av_q2d(((AVMasteringDisplayMetadata *)mastering->data)->max_luminance);
+    item->peak = eiga->peak;
+    return 1;
+}
+
+// Write the picture eiga_next just returned into `luma` and `chroma`, sized
+// as it said, rows packed tight. Its values are left as they are: the GPU
+// turns them into colour.
+int eiga_picture(Eiga *eiga, uint8_t *luma, uint8_t *chroma) {
+    AVFrame *src = eiga->picture, *out = eiga->out;
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(eiga->out_format);
+    int bytes = d->comp[0].depth > 8 ? 2 : 1;
+    int cw = AV_CEIL_RSHIFT(src->width, d->log2_chroma_w);
+    int ch = AV_CEIL_RSHIFT(src->height, d->log2_chroma_h);
+    if (eiga->layout != EIGA_SWSCALE) {
+        av_image_copy_plane(luma, src->width * bytes, src->data[0], src->linesize[0], src->width * bytes,
+                            src->height);
+        if (eiga->layout == EIGA_SEMI_PLANAR) {
+            av_image_copy_plane(chroma, cw * 2 * bytes, src->data[1], src->linesize[1], cw * 2 * bytes, ch);
+        } else if (bytes == 1) {
+            for (int y = 0; y < ch; y++) {
+                const uint8_t *u = src->data[1] + (size_t)y * src->linesize[1];
+                const uint8_t *v = src->data[2] + (size_t)y * src->linesize[2];
+                uint8_t *o = chroma + (size_t)y * cw * 2;
+                for (int x = 0; x < cw; x++) {
+                    o[2 * x] = u[x];
+                    o[2 * x + 1] = v[x];
+                }
+            }
+        } else {
+            // The values stay at the bottom of each sample, as the GPU is
+            // told they are.
+            for (int y = 0; y < ch; y++) {
+                const uint16_t *u = (const uint16_t *)(src->data[1] + (size_t)y * src->linesize[1]);
+                const uint16_t *v = (const uint16_t *)(src->data[2] + (size_t)y * src->linesize[2]);
+                uint16_t *o = (uint16_t *)(chroma + (size_t)y * cw * 4);
+                for (int x = 0; x < cw; x++) {
+                    o[2 * x] = u[x];
+                    o[2 * x + 1] = v[x];
+                }
+            }
+        }
+        av_frame_unref(src);
+        return 0;
+    }
+    av_frame_unref(out);
+    out->format = eiga->out_format;
+    out->width = src->width;
+    out->height = src->height;
+    // The same colours, so swscale only rearranges the samples.
+    out->color_range = src->color_range;
+    out->colorspace = src->colorspace;
+    out->color_primaries = src->color_primaries;
+    out->color_trc = src->color_trc;
+    out->chroma_location = src->chroma_location;
+    size_t luma_len = (size_t)src->width * src->height * bytes;
+    size_t chroma_len = (size_t)cw * ch * 2 * bytes;
+    out->buf[0] = av_buffer_create(luma, luma_len, keep, NULL, 0);
+    out->buf[1] = av_buffer_create(chroma, chroma_len, keep, NULL, 0);
+    if (!out->buf[0] || !out->buf[1]) {
+        av_frame_unref(out);
         return fail(eiga, "picture", AVERROR(ENOMEM));
-    out->data[0] = dst;
-    out->linesize[0] = width * 4;
+    }
+    out->data[0] = luma;
+    out->data[1] = chroma;
+    out->linesize[0] = src->width * bytes;
+    out->linesize[1] = cw * 2 * bytes;
     int r = sws_scale_frame(eiga->sws, out, src);
     av_frame_unref(out);
     av_frame_unref(src);
@@ -477,6 +752,7 @@ int eiga_seek(Eiga *eiga, double time) {
         avcodec_flush_buffers(eiga->sdec);
     swr_free(&eiga->swr);
     av_frame_unref(eiga->vframe);
+    av_frame_unref(eiga->hwframe);
     eiga->draining = eiga->vdone = eiga->adone = 0;
     eiga->from = time;
     eiga->vnext = eiga->anext = time;

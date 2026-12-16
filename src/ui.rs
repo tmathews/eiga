@@ -21,9 +21,12 @@ const VOLUME_BAR: f32 = 96.0;
 const VOLUME_LEAD: f32 = 6.0;
 const VOLUME_TAIL: f32 = 14.0;
 const MENU_ROW: f32 = 38.0;
-/// Text sizes: the time, and the subtitle menu's rows.
+/// Text sizes: the time, a menu's rows, and a notice.
 const TIME_SIZE: f32 = 19.0;
 const MENU_SIZE: f32 = 16.0;
+const NOTICE_SIZE: f32 = 18.0;
+/// Seconds a notice shows for.
+const NOTICE_TIME: f32 = 1.5;
 /// Seconds without the pointer moving before the controls fade.
 const LINGER: f32 = 2.5;
 /// Seconds between seeks while the scrubber is dragged: each one restarts
@@ -45,7 +48,7 @@ macro_rules! svg {
         .as_bytes()
     };
 }
-const ICONS: [(&str, &[u8]); 6] = [
+const ICONS: [(&str, &[u8]); 7] = [
     ("play", svg!(r#"<path d="M6 4l14 8-14 8z"/>"#)),
     ("pause", svg!(r#"<path d="M5 4h5v16H5zM14 4h5v16h-5z"/>"#)),
     (
@@ -68,7 +71,42 @@ const ICONS: [(&str, &[u8]); 6] = [
         "window",
         svg!(r#"<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5" fill="none" stroke-width="2"/>"#),
     ),
+    (
+        "settings",
+        svg!(
+            r#"<path d="M3 5h18v2H3zM3 11h18v2H3zM3 17h18v2H3zM6 3h3v6H6zM14 9h3v6h-3zM9 15h3v6H9z"/>"#
+        ),
+    ),
 ];
+
+/// The menus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Menu {
+    Sound,
+    Subtitles,
+    Settings,
+}
+
+/// What a menu row does when clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Subtitles(Option<usize>),
+    Sound(usize),
+    Loop,
+    CloseAtEnd,
+}
+
+enum RowKind {
+    /// One of a set, marked when chosen.
+    Choice(Act, bool),
+    /// On or off.
+    Toggle(Act, bool),
+}
+
+struct Row {
+    text: String,
+    kind: RowKind,
+}
 
 /// What the pointer is over.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,9 +118,11 @@ enum Hit {
     Play,
     Volume,
     VolumeBar,
+    Sound,
     Subtitles,
+    Settings,
     Fullscreen,
-    /// A row of the subtitle menu: 0 is "Off", then the tracks.
+    /// A row of the open menu.
     Menu(usize),
 }
 
@@ -114,18 +154,21 @@ struct Layout {
     play: Rect,
     volume: Rect,
     volume_bar: Rect,
+    sound: Rect,
     subtitles: Rect,
+    settings: Rect,
     fullscreen: Rect,
     /// The whole strip the controls take.
     bar: Rect,
-    /// The subtitle menu, and how many rows it shows.
+    /// The open menu, and how many rows it shows.
     menu: Rect,
     rows: usize,
 }
 
 impl Layout {
     /// `volume_open` is how far the volume bar has slid open, 0 to 1.
-    fn new(w: f32, h: f32, tracks: usize, volume_open: f32) -> Layout {
+    /// `rows` is how many the open menu has.
+    fn new(w: f32, h: f32, rows: usize, volume_open: f32) -> Layout {
         let top = h - MARGIN - BUTTON;
         let button = |x: f32| Rect {
             x,
@@ -137,10 +180,12 @@ impl Layout {
         let scrub_y = h - SCRUB_UP;
         // The menu grows up from the scrubber, as tall as the window lets it.
         let room = ((scrub_y - MARGIN) / MENU_ROW).floor().max(1.0) as usize;
-        let rows = (tracks + 1).min(room);
+        let rows = rows.min(room);
         let menu_w = 340.0_f32.min(w - 2.0 * MARGIN);
         let volume = button(MARGIN + BUTTON + 4.0);
         let menu_h = rows as f32 * MENU_ROW;
+        let subtitles = button(fullscreen.x - BUTTON - 4.0);
+        let sound = button(subtitles.x - BUTTON - 4.0);
         Layout {
             scrub: (MARGIN, scrub_y, w - 2.0 * MARGIN),
             play: button(MARGIN),
@@ -152,7 +197,9 @@ impl Layout {
                 w: (VOLUME_LEAD + VOLUME_BAR + VOLUME_TAIL) * volume_open,
                 h: BUTTON,
             },
-            subtitles: button(fullscreen.x - BUTTON - 4.0),
+            sound,
+            subtitles,
+            settings: button(sound.x - BUTTON - 4.0),
             fullscreen,
             bar: Rect {
                 x: 0.0,
@@ -173,8 +220,11 @@ impl Layout {
 
 /// Where the picture draws: as large as fits the window, centred.
 pub fn video_rect<A>(engine: &impl Engine<A>, video: &Video) -> Option<[f32; 4]> {
-    let (w, h) = engine.image_size(video.image()?)?;
-    let (w, h) = (w as f32, h as f32);
+    video.picture()?;
+    // The size it shows at, which a file with pixels that aren't square
+    // gives apart from the size it is stored at.
+    let info = video.info();
+    let (w, h) = (info.width.max(1) as f32, info.height.max(1) as f32);
     let (sw, sh) = engine.size();
     let scale = (sw / w).min(sh / h);
     Some([
@@ -202,7 +252,7 @@ pub struct Ui {
     idle: f32,
     hover: Hit,
     drag: Option<Drag>,
-    menu: bool,
+    menu: Option<Menu>,
     /// How far the volume bar has slid open: it opens while the pointer is
     /// on the speaker or the bar, and pushes the time along.
     volume_open: f32,
@@ -213,6 +263,10 @@ pub struct Ui {
     /// The last time sought while dragging, and seconds since.
     sought: f64,
     since_seek: f32,
+    /// Quit once the video has played to its end, unless it loops.
+    pub close_at_end: bool,
+    /// A line telling of a change made by a key, and seconds it has shown.
+    notice: Option<(String, f32)>,
 }
 
 impl Ui {
@@ -226,12 +280,100 @@ impl Ui {
             idle: 0.0,
             hover: Hit::Video,
             drag: None,
-            menu: false,
+            menu: None,
             volume_open: 0.0,
             menu_top: 0,
             unmuted: 1.0,
             sought: 0.0,
             since_seek: 0.0,
+            close_at_end: true,
+            notice: None,
+        }
+    }
+
+    /// Tell of a change made out of sight of the controls, such as by a
+    /// key.
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), 0.0));
+    }
+
+    pub fn toggle_loop(&mut self, video: &mut Video) {
+        video.looping = !video.looping;
+        self.notice(if video.looping { "Loop on" } else { "Loop off" });
+    }
+
+    pub fn toggle_close_at_end(&mut self) {
+        self.close_at_end = !self.close_at_end;
+        self.notice(match self.close_at_end {
+            true => "Close when finished",
+            false => "Stay open when finished",
+        });
+    }
+
+    /// Move on to the next sound track, and from the last to the first.
+    pub fn next_sound_track<A>(&mut self, engine: &mut impl Engine<A>, video: &mut Video) {
+        let tracks = &video.info().sound_tracks;
+        let Some(now) = video.sound_track() else {
+            self.notice("No sound");
+            return;
+        };
+        if tracks.len() < 2 {
+            self.notice("Only one sound track");
+            return;
+        }
+        let next = (now + 1) % tracks.len();
+        self.notice(format!("Sound: {}", tracks[next]));
+        video.set_sound_track(engine, next);
+    }
+
+    /// The open menu's rows.
+    fn rows(&self, video: &Video) -> Vec<Row> {
+        let info = video.info();
+        let mut rows = Vec::new();
+        match self.menu {
+            None => {}
+            Some(Menu::Subtitles) => {
+                let chosen = video.subtitles();
+                let tracks = info.subtitles.iter().enumerate();
+                for (track, name) in [(None, "Off")]
+                    .into_iter()
+                    .chain(tracks.map(|(n, name)| (Some(n), name.as_str())))
+                {
+                    rows.push(Row {
+                        text: name.into(),
+                        kind: RowKind::Choice(Act::Subtitles(track), track == chosen),
+                    });
+                }
+            }
+            Some(Menu::Sound) => {
+                for (n, name) in info.sound_tracks.iter().enumerate() {
+                    let chosen = video.sound_track() == Some(n);
+                    rows.push(Row {
+                        text: name.clone(),
+                        kind: RowKind::Choice(Act::Sound(n), chosen),
+                    });
+                }
+            }
+            Some(Menu::Settings) => {
+                rows.push(Row {
+                    text: "Loop".into(),
+                    kind: RowKind::Toggle(Act::Loop, video.looping),
+                });
+                rows.push(Row {
+                    text: "Close when finished".into(),
+                    kind: RowKind::Toggle(Act::CloseAtEnd, self.close_at_end),
+                });
+            }
+        }
+        rows
+    }
+
+    fn act<A>(&mut self, engine: &mut impl Engine<A>, video: &mut Video, act: Act) {
+        match act {
+            Act::Subtitles(track) => video.set_subtitles(engine, track),
+            Act::Sound(track) => video.set_sound_track(engine, track),
+            Act::Loop => video.looping = !video.looping,
+            Act::CloseAtEnd => self.close_at_end = !self.close_at_end,
         }
     }
 
@@ -271,10 +413,10 @@ impl Ui {
         self.wake();
     }
 
-    fn hit(&self, layout: &Layout, tracks: usize, x: f32, y: f32) -> Hit {
-        if self.menu && layout.menu.holds(x, y) {
+    fn hit(&self, layout: &Layout, rows: usize, x: f32, y: f32) -> Hit {
+        if self.menu.is_some() && layout.menu.holds(x, y) {
             let row = ((y - layout.menu.y) / MENU_ROW) as usize + self.menu_top;
-            return Hit::Menu(row.min(tracks));
+            return Hit::Menu(row.min(rows.saturating_sub(1)));
         }
         if self.shown < 0.5 || !layout.bar.holds(x, y) {
             return Hit::Video;
@@ -287,7 +429,9 @@ impl Ui {
             (layout.play, Hit::Play),
             (layout.volume, Hit::Volume),
             (layout.volume_bar, Hit::VolumeBar),
+            (layout.sound, Hit::Sound),
             (layout.subtitles, Hit::Subtitles),
+            (layout.settings, Hit::Settings),
             (layout.fullscreen, Hit::Fullscreen),
         ]
         .into_iter()
@@ -300,12 +444,18 @@ impl Ui {
     pub fn update<A>(&mut self, engine: &mut impl Engine<A>, video: &mut Video, dt: f32) {
         let pointer = *engine.pointer();
         let (w, h) = engine.size();
-        let tracks = video.info().subtitles.len();
-        let layout = Layout::new(w, h, tracks, self.volume_open);
+        if let Some((_, shown)) = &mut self.notice {
+            *shown += dt;
+            if *shown > NOTICE_TIME {
+                self.notice = None;
+            }
+        }
+        let rows = self.rows(video);
+        let layout = Layout::new(w, h, rows.len(), self.volume_open);
         // A mouse that left the window keeps its last place, which is
         // often on the controls: it is over nothing.
         let hit = match pointer.over {
-            true => self.hit(&layout, tracks, pointer.x, pointer.y),
+            true => self.hit(&layout, rows.len(), pointer.x, pointer.y),
             false => Hit::Video,
         };
         self.hover = hit;
@@ -325,8 +475,7 @@ impl Ui {
             |x: f32| ((x - layout.volume_bar.x - VOLUME_LEAD) / VOLUME_BAR).clamp(0.0, 1.0);
 
         if pressed {
-            let menu = self.menu;
-            self.menu = false;
+            let menu = self.menu.take();
             match hit {
                 Hit::Scrub if duration.is_some() => {
                     self.drag = Some(Drag::Scrub(time_at(pointer.x)));
@@ -334,22 +483,43 @@ impl Ui {
                     self.sought = -1.0;
                 }
                 Hit::VolumeBar => self.drag = Some(Drag::Volume),
-                Hit::Play => video.set_paused(!video.paused()),
+                Hit::Play => video.toggle_play(engine),
                 Hit::Volume => self.toggle_mute(engine, video),
-                Hit::Subtitles => self.menu = !menu && tracks > 0,
+                Hit::Sound if !video.info().sound_tracks.is_empty() => {
+                    self.menu = (menu != Some(Menu::Sound)).then_some(Menu::Sound);
+                    self.menu_top = 0;
+                }
+                Hit::Subtitles if !video.info().subtitles.is_empty() => {
+                    self.menu = (menu != Some(Menu::Subtitles)).then_some(Menu::Subtitles);
+                    self.menu_top = 0;
+                }
+                Hit::Settings => {
+                    self.menu = (menu != Some(Menu::Settings)).then_some(Menu::Settings);
+                    self.menu_top = 0;
+                }
                 Hit::Fullscreen => {
                     let on = !engine.fullscreen();
                     engine.set_fullscreen(on);
                 }
-                Hit::Menu(row) => video.set_subtitles(engine, row.checked_sub(1)),
+                Hit::Menu(row) => {
+                    match rows.get(row).map(|r| &r.kind) {
+                        Some(RowKind::Choice(act, _)) => self.act(engine, video, *act),
+                        // A toggle leaves the menu open, to see it change.
+                        Some(RowKind::Toggle(act, _)) => {
+                            self.act(engine, video, *act);
+                            self.menu = menu;
+                        }
+                        _ => self.menu = menu,
+                    }
+                }
                 // A click on the picture closes the menu, or else pauses.
-                Hit::Video if !menu => video.set_paused(!video.paused()),
+                Hit::Video if menu.is_none() => video.toggle_play(engine),
                 _ => {}
             }
         }
         if scroll != 0.0 {
             if matches!(hit, Hit::Menu(_)) {
-                let last = (tracks + 1).saturating_sub(layout.rows);
+                let last = rows.len().saturating_sub(layout.rows);
                 let to = self.menu_top as f32 + scroll.signum();
                 self.menu_top = (to.max(0.0) as usize).min(last);
             } else {
@@ -387,8 +557,9 @@ impl Ui {
         };
 
         let wanted = video.paused()
+            || video.ended()
             || self.drag.is_some()
-            || self.menu
+            || self.menu.is_some()
             || (pointer.over && (self.idle < LINGER || hit != Hit::Video));
         let step = dt * 6.0;
         self.shown = if wanted {
@@ -403,8 +574,10 @@ impl Ui {
     pub fn draw<A>(&self, engine: &mut impl Engine<A>, video: &Video) {
         let (w, h) = engine.size();
         let tracks = &video.info().subtitles;
-        let layout = Layout::new(w, h, tracks.len(), self.volume_open);
+        let rows = self.rows(video);
+        let layout = Layout::new(w, h, rows.len(), self.volume_open);
         self.draw_subtitles(engine, video, h - layout.bar.h * self.shown);
+        self.draw_notice(engine);
         let a = self.shown;
         if a <= 0.0 {
             return;
@@ -437,6 +610,8 @@ impl Ui {
         let duration = video.info().duration.unwrap_or(0.0);
         let time = match self.drag {
             Some(Drag::Scrub(to)) => to,
+            // Rounded down, the end would read a second short.
+            _ if video.ended() && duration > 0.0 => duration,
             _ => video.time(),
         };
         let at = if duration > 0.0 {
@@ -458,16 +633,43 @@ impl Ui {
             radius: notch,
         });
 
-        let play = if video.paused() { "play" } else { "pause" };
+        let play = if video.paused() || video.ended() {
+            "play"
+        } else {
+            "pause"
+        };
         self.button(engine, layout.play, Hit::Play, play, 1.0);
         let volume = if video.volume() > 0.0 {
             "volume"
         } else {
             "muted"
         };
-        self.button(engine, layout.volume, Hit::Volume, volume, 1.0);
-        let dim = if tracks.is_empty() { 0.35 } else { 1.0 };
-        self.subtitles_button(engine, layout.subtitles, dim, video.subtitles().is_some());
+        // Dimmed with nothing to hear; it still sets the volume.
+        let audible = video.sound_track().is_some();
+        let alpha = if audible { 1.0 } else { 0.35 };
+        self.button(engine, layout.volume, Hit::Volume, volume, alpha);
+        // Dimmed when there is nothing to choose between.
+        let dim = |none: bool| if none { 0.35 } else { 1.0 };
+        let sounds = video.info().sound_tracks.len();
+        self.word_button(
+            engine,
+            layout.sound,
+            Hit::Sound,
+            "AUD",
+            dim(sounds < 2),
+            false,
+        );
+        let on = video.subtitles().is_some();
+        let subtitles = Hit::Subtitles;
+        self.word_button(
+            engine,
+            layout.subtitles,
+            subtitles,
+            "SUB",
+            dim(tracks.is_empty()),
+            on,
+        );
+        self.button(engine, layout.settings, Hit::Settings, "settings", 1.0);
         let full = if engine.fullscreen() {
             "window"
         } else {
@@ -510,8 +712,8 @@ impl Ui {
         label.alpha = a;
         engine.draw(Draw::Label(label));
 
-        if self.menu {
-            self.draw_menu(engine, video, &layout);
+        if self.menu.is_some() {
+            self.draw_menu(engine, &rows, &layout);
         }
     }
 
@@ -545,11 +747,19 @@ impl Ui {
         });
     }
 
-    /// The subtitle button: the word in a box, underlined while a track
-    /// shows. Text is drawn as text, which stays sharper than letters in
-    /// an icon this small.
-    fn subtitles_button<A>(&self, engine: &mut impl Engine<A>, r: Rect, alpha: f32, on: bool) {
-        self.lit(engine, r, Hit::Subtitles);
+    /// A button named by a word in a box, such as the subtitles', with a
+    /// line under it while `on`. Text is drawn as text, which stays sharper
+    /// than letters in an icon this small.
+    fn word_button<A>(
+        &self,
+        engine: &mut impl Engine<A>,
+        r: Rect,
+        hit: Hit,
+        word: &str,
+        alpha: f32,
+        on: bool,
+    ) {
+        self.lit(engine, r, hit);
         let a = alpha * self.shown;
         let (w, h) = (42.0, 24.0);
         let (x, y) = (
@@ -565,7 +775,7 @@ impl Ui {
         let size = 13.0;
         let metrics = engine.font_metrics(None, size);
         let top = (y + (h - metrics.line_height) / 2.0).round();
-        let mut label = Label::new("SUB", x + w / 2.0, top, size, WHITE);
+        let mut label = Label::new(word, x + w / 2.0, top, size, WHITE);
         label.align = Align::Center;
         label.alpha = a;
         engine.draw(Draw::Label(label));
@@ -582,59 +792,83 @@ impl Ui {
         }
     }
 
-    fn draw_menu<A>(&self, engine: &mut impl Engine<A>, video: &Video, layout: &Layout) {
+    fn draw_menu<A>(&self, engine: &mut impl Engine<A>, rows: &[Row], layout: &Layout) {
         let m = layout.menu;
         let a = self.shown;
-        engine.draw(Draw::Rect {
-            x: m.x,
-            y: m.y,
-            w: m.w,
-            h: m.h,
-            color: 0x111111,
-            alpha: 0.92 * a,
+        let rect = |x: f32, y: f32, w: f32, h: f32, color: u32, alpha: f32| Draw::Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            alpha: alpha * a,
             radius: 0.0,
-        });
-        let size = MENU_SIZE;
-        let metrics = engine.font_metrics(None, size);
-        let chosen = video.subtitles().map_or(0, |t| t + 1);
-        let names = std::iter::once("Off").chain(video.info().subtitles.iter().map(String::as_str));
-        for (slot, (row, name)) in names
+        };
+        engine.draw(rect(m.x, m.y, m.w, m.h, 0x111111, 0.92));
+        for (slot, (n, row)) in rows
+            .iter()
             .enumerate()
             .skip(self.menu_top)
             .take(layout.rows)
             .enumerate()
         {
             let y = m.y + slot as f32 * MENU_ROW;
-            if self.hover == Hit::Menu(row) {
-                engine.draw(Draw::Rect {
-                    x: m.x,
-                    y,
-                    w: m.w,
-                    h: MENU_ROW,
-                    color: WHITE,
-                    alpha: 0.12 * a,
-                    radius: 0.0,
-                });
+            if self.hover == Hit::Menu(n) {
+                engine.draw(rect(m.x, y, m.w, MENU_ROW, WHITE, 0.12));
             }
-            if row == chosen {
-                engine.draw(Draw::Rect {
-                    x: m.x,
-                    y,
-                    w: 3.0,
-                    h: MENU_ROW,
-                    color: ACCENT,
-                    alpha: a,
-                    radius: 0.0,
-                });
+            let mut room = m.w - 36.0;
+            let mut color = 0xC8C8C8;
+            match row.kind {
+                RowKind::Choice(_, true) => {
+                    engine.draw(rect(m.x, y, 3.0, MENU_ROW, ACCENT, 1.0));
+                    color = WHITE;
+                }
+                RowKind::Choice(_, false) => {}
+                // A switch at the row's end: a track, and a block at the
+                // end it is set to.
+                RowKind::Toggle(_, on) => {
+                    let (tw, th) = (34.0, 16.0);
+                    let (tx, ty) = (m.x + m.w - 18.0 - tw, (y + (MENU_ROW - th) / 2.0).round());
+                    let track = if on { ACCENT } else { 0x555555 };
+                    engine.draw(rect(tx, ty, tw, th, track, 1.0));
+                    let knob = if on { tx + tw - th } else { tx };
+                    engine.draw(rect(knob + 2.0, ty + 2.0, th - 4.0, th - 4.0, WHITE, 1.0));
+                    room -= tw + 12.0;
+                    if on {
+                        color = WHITE;
+                    }
+                }
             }
-            let color = if row == chosen { WHITE } else { 0xC8C8C8 };
+            let size = MENU_SIZE;
+            let metrics = engine.font_metrics(None, size);
             let top = (y + (MENU_ROW - metrics.line_height) / 2.0).round();
-            let mut label = Label::new(name, m.x + 18.0, top, size, color);
+            let mut label = Label::new(&row.text, m.x + 18.0, top, size, color);
             label.alpha = a;
             // A long name shrinks to the row rather than running out of it.
-            label.fit = Some([m.w - 36.0, MENU_ROW]);
+            label.fit = Some([room, MENU_ROW]);
             engine.draw(Draw::Label(label));
         }
+    }
+
+    /// The notice, at the top left, fading as its time runs out.
+    fn draw_notice<A>(&self, engine: &mut impl Engine<A>) {
+        let Some((text, shown)) = &self.notice else {
+            return;
+        };
+        let alpha = ((NOTICE_TIME - shown) / 0.3).clamp(0.0, 1.0);
+        let mut label = Label::new(text, MARGIN + 14.0, MARGIN + 8.0, NOTICE_SIZE, WHITE);
+        label.alpha = alpha;
+        let [bx, by, bw, bh] = engine.measure(&label).bounds;
+        engine.draw(Draw::Rect {
+            x: (bx - 14.0).round(),
+            y: (by - 8.0).round(),
+            w: (bw + 28.0).round(),
+            h: (bh + 16.0).round(),
+            color: 0,
+            alpha: 0.6 * alpha,
+            radius: 0.0,
+        });
+        engine.draw(Draw::Label(label));
     }
 
     /// Draw the cue showing, clear of the controls: text on a dark box, or

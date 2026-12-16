@@ -5,14 +5,14 @@
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::ptr;
 
-use crate::picture::{Matrix, Picture, Plane, VideoDecoder};
+use crate::picture::{Colour, Matrix, Picture, Plane, VideoDecoder};
 
 /// The decoder ABI of the libvpx headers the structs below were copied
 /// from (1.13 to 1.17). libvpx refuses another, so a mismatch is an error
 /// at open rather than a misread struct.
 const DECODER_ABI: c_int = 12;
 
-/// `vpx_img_fmt_t`: set for 16-bit samples, which the player doesn't read.
+/// `vpx_img_fmt_t`: set for 16-bit samples, which hold 10 or 12 bits.
 const FMT_HIGH_BIT_DEPTH: c_int = 0x800;
 
 #[repr(C)]
@@ -159,9 +159,8 @@ impl VideoDecoder for Decoder {
             let Some(image) = (unsafe { image.as_ref() }) else {
                 return Ok(());
             };
-            if image.fmt & FMT_HIGH_BIT_DEPTH != 0 {
-                return Err(format!("{}-bit video is not supported", image.bit_depth));
-            }
+            let deep = image.fmt & FMT_HIGH_BIT_DEPTH != 0;
+            let n = if deep { 2 } else { 1 };
             let (w, h) = (image.d_w as usize, image.d_h as usize);
             let (sx, sy) = (image.x_chroma_shift, image.y_chroma_shift);
             let (cw, ch) = ((w + (1 << sx) - 1) >> sx, (h + (1 << sy) - 1) >> sy);
@@ -170,7 +169,7 @@ impl VideoDecoder for Decoder {
                 let len = if rows == 0 {
                     0
                 } else {
-                    stride * (rows - 1) + width
+                    stride * (rows - 1) + width * n
                 };
                 Plane {
                     data: unsafe { std::slice::from_raw_parts(image.planes[i], len) },
@@ -184,13 +183,23 @@ impl VideoDecoder for Decoder {
                 u: plane(1, ch, cw),
                 v: plane(2, ch, cw),
                 chroma_shift: (sx, sy),
-                // vpx_color_space_t: 1 is BT.601, 2 is BT.709.
-                matrix: match image.cs {
-                    1 => Some(Matrix::Bt601),
-                    2 => Some(Matrix::Bt709),
-                    _ => None,
+                deep,
+                // How the picture's values map to light is the file's to
+                // say, not the codec's, and the file's reader doesn't tell:
+                // they are taken as standard.
+                colour: Colour {
+                    // vpx_color_space_t.
+                    matrix: match image.cs {
+                        1 | 3 => Some(Matrix::Bt601),
+                        2 => Some(Matrix::Bt709),
+                        5 => Some(Matrix::Bt2020),
+                        _ => None,
+                    },
+                    full_range: image.range == 1,
+                    wide: image.cs == 5,
+                    depth: if deep { image.bit_depth } else { 8 },
+                    ..Colour::default()
                 },
-                full_range: image.range == 1,
             });
         }
     }

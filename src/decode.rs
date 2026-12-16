@@ -12,15 +12,7 @@ use std::thread;
 /// How many pictures and runs of sound wait for the player to take them.
 const QUEUE: usize = 4;
 
-/// A picture ready to draw.
-pub struct Frame {
-    /// When it shows, in seconds from the start of the file.
-    pub time: f64,
-    pub width: u32,
-    pub height: u32,
-    /// Opaque RGBA, row by row.
-    pub rgba: Vec<u8>,
-}
+pub use crate::picture::Frame;
 
 /// A run of decoded sound.
 pub struct Chunk {
@@ -128,6 +120,10 @@ pub struct Info {
     pub decoder: &'static str,
     /// A name for each subtitle track the reader can decode.
     pub subtitles: Vec<String>,
+    /// A name for each sound track the reader can decode, and the one it
+    /// plays unless told otherwise.
+    pub sound_tracks: Vec<String>,
+    pub sound_track: Option<usize>,
 }
 
 /// A file being read and decoded, by whichever reader opened it.
@@ -144,6 +140,18 @@ pub trait Media: Send {
     /// Hand over cues from this subtitle track from here on, counted as
     /// in [`Info::subtitles`], or none.
     fn subtitles(&mut self, _track: Option<usize>) {}
+
+    /// Hand over sound from this track from here on, counted as in
+    /// [`Info::sound_tracks`].
+    fn sound(&mut self, _track: usize) {}
+}
+
+/// Where to carry on from, and with which tracks.
+#[derive(Clone, Copy, Debug)]
+pub struct Seek {
+    pub time: f64,
+    pub subtitles: Option<usize>,
+    pub sound: Option<usize>,
 }
 
 /// Which reader opens a file.
@@ -164,29 +172,31 @@ pub struct Source {
     /// the queue still holds items from before a seek when one is asked
     /// for, and the number tells them apart.
     pub items: Receiver<(u64, Item)>,
-    seeks: Sender<(u64, f64, Option<usize>)>,
+    seeks: Sender<(u64, Seek)>,
     seek: u64,
 }
 
 impl Source {
-    /// Carry on from `time` seconds into the file, with cues from the
-    /// subtitle track given. Returns the number items from there on carry.
-    pub fn seek(&mut self, time: f64, subtitles: Option<usize>) -> u64 {
+    /// Carry on from where `to` says. Returns the number items from there
+    /// on carry.
+    pub fn seek(&mut self, to: Seek) -> u64 {
         self.seek += 1;
         // The thread is gone only after a failure, which the player has
         // been told of.
-        let _ = self.seeks.send((self.seek, time, subtitles));
+        let _ = self.seeks.send((self.seek, to));
         self.seek
     }
 }
 
-/// Open the file at `path` and start decoding it. Problems with the file
-/// itself are found here, before a thread starts.
-pub fn open(path: &Path, decoder: Decoder) -> Result<Source, String> {
+/// Open the file at `path` and start decoding it, its video on the first
+/// of the GPU devices in `hardware` that can where the reader is able to.
+/// Problems with the file itself are found here, before a thread starts.
+pub fn open(path: &Path, decoder: Decoder, hardware: &[&str]) -> Result<Source, String> {
+    let _ = hardware;
     let (info, mut media) = match decoder {
         Decoder::Rust => crate::native::open(path)?,
         #[cfg(feature = "ffmpeg")]
-        Decoder::Auto | Decoder::Ffmpeg => crate::ffmpeg::open(path)?,
+        Decoder::Auto | Decoder::Ffmpeg => crate::ffmpeg::open(path, hardware)?,
         #[cfg(not(feature = "ffmpeg"))]
         Decoder::Auto => crate::native::open(path)?,
         #[cfg(not(feature = "ffmpeg"))]
@@ -217,7 +227,7 @@ fn run(
     media: &mut dyn Media,
     seek: &mut u64,
     items: &SyncSender<(u64, Item)>,
-    seeks: &Receiver<(u64, f64, Option<usize>)>,
+    seeks: &Receiver<(u64, Seek)>,
 ) -> Result<(), String> {
     let mut ended = false;
     loop {
@@ -238,10 +248,13 @@ fn run(
             }
         }
         let item = match asked {
-            Some((number, time, subtitles)) => {
+            Some((number, to)) => {
                 *seek = number;
-                media.subtitles(subtitles);
-                ended = !media.seek(time)?;
+                media.subtitles(to.subtitles);
+                if let Some(track) = to.sound {
+                    media.sound(track);
+                }
+                ended = !media.seek(to.time)?;
                 if !ended {
                     continue;
                 }
