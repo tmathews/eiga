@@ -1,0 +1,21 @@
+[package]
+name = "eiga"
+description = "A small video player on Stage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+stage = { path = "../stage" }
+symphonia = { version = "0.6.1", default-features = false, features = ["mkv", "vorbis"] }
+
+# FFmpeg plays what the Rust decoders can't, which is most files in the wild.
+# Without it the player is Rust and libvpx alone: VP8 or VP9 with Vorbis.
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["dep:cc", "dep:pkg-config"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
