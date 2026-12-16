@@ -1,6 +1,6 @@
 # Eiga
 
-Eiga is a small video player built on [Stage](../stage/README.md). It
+Eiga is a small video player built on [Stage](vendor/stage/README.md). It
 exists to prove what a game needs to play video through Stage, and to find
 what Stage itself must provide, before any game depends on it.
 
@@ -25,8 +25,12 @@ untouched, and come back when the pointer moves.
 | F | Toggles fullscreen |
 | Escape | Quits |
 
-Building needs libvpx and FFmpeg's libraries installed, a C compiler, and
-Stage checked out beside this folder.
+Building needs libvpx and FFmpeg's libraries installed, and a C compiler.
+Stage comes in as a submodule, so clone with it:
+
+```sh
+git clone --recursive https://github.com/tmathews/eiga.git
+```
 
 ## What It Plays
 
@@ -177,7 +181,7 @@ What is missing for each is the video decoder itself.
 
 A headless run plays a file without a window or sound, and saves pictures on
 the frames a script names. See Stage's
-[Automated Runs](../stage/docs/automated-runs.md).
+[Automated Runs](vendor/stage/docs/automated-runs.md).
 
 ```sh
 cargo run -- --headless --mute --script shots.txt assets/test.mkv

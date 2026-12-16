@@ -1,0 +1,3 @@
+[submodule "vendor/stage"]
+	path = vendor/stage
+	url = https://github.com/tmathews/stage.git
