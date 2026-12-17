@@ -263,6 +263,8 @@ fn main() -> ExitCode {
         }
         ui.update(&mut stage, &mut video, dt);
         video.update(&mut stage);
+        // The screen stays on while there is a picture moving to watch.
+        stage.keep_awake(!video.paused() && !video.ended());
         let finished = video.ended() && !video.looping && ui.close_at_end;
         if finished || video.error().is_some() {
             stage.quit();
